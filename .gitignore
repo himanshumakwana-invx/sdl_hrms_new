@@ -1,0 +1,10 @@
+/invx_code_application/logs/*
+/Releases/.DS_Store.DS_Store
+**/.DS_Store
+*/cache/*
+!*/cache/index.html
+!*/cache/.htaccess
+.env
+
+files/salary/*
+hrms_database_sql_file/sdl_hrms_db_1.sql
