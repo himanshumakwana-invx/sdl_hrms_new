@@ -125,8 +125,7 @@
                     ?> 
             </select>
         </div>
-        <div class="col-lg-2 col-md-2 col-sm-2 col-xs-12 dropdownSkill">
-            <div class="clearfix"></div>
+        <div class="pull-right" style="margin-top:20px;">
             <label class="btn btn-primary" id="applyUserFilter">Apply</label>
             <label class="btn btn-danger" id="clearUserFilter">Clear</label>
         </div>
@@ -177,7 +176,8 @@ $(document).ready(function () {
             responsive:true,
             "processing": true,
             "serverSide": true,
-            "pageLength": 50,
+            "pageLength": 20,
+            "lengthMenu": [[10, 20, 25, 50, 100], [10, 20, 25, 50, 100]],
             "destroy": true,
             contentType: "application/json; charset=utf-8",
             dataType: "json",
