@@ -1695,10 +1695,10 @@ DECLARE cur_kra_alloc CURSOR FOR
     -- joining date to @till_date and paces itself adaptively: the daily
     -- rate is driven by the remaining sites over the remaining days (with
     -- a seeded jitter, so some dates stay empty and gaps are irregular),
-    -- capped at 2 records per date. While fewer than 8 joined users still
+    -- capped at 4 records per active date, with irregular 1-3 day gaps. While fewer than 8 joined users still
     -- have sites left and there is comfortable slack, days are skipped so
     -- a backlog builds up first; once slack (days beyond the minimum
-    -- needed at 2/day) falls to 30 days the builder runs at the full 2/day
+    -- needed at 4/day) falls to 5 days the builder runs at the full 4/day
     -- to guarantee every site is placed without piling onto @till_date.
     -- Each slot goes to the eligible user with the smallest assigned/site
     -- ratio (skipping the previous slot's user and users already served
@@ -1740,7 +1740,7 @@ DECLARE cur_kra_alloc CURSOR FOR
             LEAVE pw_day_loop;
         END IF;
         SET @pw_remaining_days = DATEDIFF(DATE(@till_date), @pw_slot_date) + 1;
-        SET @pw_slack = @pw_remaining_days - CEIL((@pw_total_sites - @pw_assigned_total) / 2);
+        SET @pw_slack = @pw_remaining_days - CEIL((@pw_total_sites - @pw_assigned_total) / 4);
         SET @pw_backlog = (
             SELECT COUNT(*) FROM tmp_pw_alloc
             WHERE join_date <= @pw_slot_date AND assigned < site_count);
@@ -1755,34 +1755,40 @@ DECLARE cur_kra_alloc CURSOR FOR
             SET @pw_slot_date = DATE_ADD(@pw_slot_date, INTERVAL 1 DAY);
             ITERATE pw_day_loop;
         END IF;
-        IF @pw_slack <= 30 THEN
-            SET @pw_credit = LEAST(2, @pw_credit + 2);
+        -- Irregular gaps: records are placed in bursts (1-4 per active day) and
+        -- the next active day follows after a seeded gap of 1-3 days, so dates
+        -- look like 7, 5, 2, 1, 28, 26 ... instead of every consecutive day.
+        -- Only when slack is nearly exhausted does it fall back to daily 4/day
+        -- to guarantee every site is placed on/before @till_date.
+        IF @pw_slack <= 5 THEN
+            SET @pw_gap = 1;
+            SET @pw_credit = LEAST(4, @pw_credit + 4);
         ELSE
-            SET @pw_target_rate = LEAST(2, (@pw_total_sites - @pw_assigned_total) / @pw_remaining_days * 1.15);
+            SET @pw_gap = 1 + MOD(CRC32(CONCAT('pwgap-', @pw_slot_date)), 3);
+            SET @pw_target_rate = LEAST(4, (@pw_total_sites - @pw_assigned_total) / (@pw_remaining_days / 2) * 1.15);
             SET @pw_roll = MOD(CRC32(CONCAT('pwday-', @pw_slot_date)), 1000) / 1000;
-            SET @pw_credit = LEAST(2, @pw_credit + @pw_target_rate * (0.5 + @pw_roll));
+            SET @pw_credit = LEAST(4, @pw_credit + @pw_target_rate * (0.5 + @pw_roll));
         END IF;
         SET @pw_cap = CAST(FLOOR(@pw_credit) AS UNSIGNED);
         IF @pw_cap = 0 THEN
-            SET @pw_slot_date = DATE_ADD(@pw_slot_date, INTERVAL 1 DAY);
+            SET @pw_slot_date = DATE_ADD(@pw_slot_date, INTERVAL @pw_gap DAY);
             ITERATE pw_day_loop;
         END IF;
         SET @pw_credit = @pw_credit - @pw_cap;
-        SET @pw_today1 = '';
-        SET @pw_today2 = '';
+        SET @pw_today = '';
         pw_pick_loop: WHILE @pw_cap > 0 AND @pw_assigned_total < @pw_total_sites DO
             SET @pw_pick_emp = (
                 SELECT emp_code FROM tmp_pw_alloc
                 WHERE join_date <= @pw_slot_date AND assigned < site_count
                   AND emp_code <> @pw_last_emp
-                  AND emp_code <> @pw_today1 AND emp_code <> @pw_today2
+                  AND FIND_IN_SET(emp_code, @pw_today) = 0
                 ORDER BY assigned / site_count ASC, assigned ASC, join_date ASC, emp_code ASC
                 LIMIT 1);
             IF @pw_pick_emp IS NULL THEN
                 SET @pw_pick_emp = (
                     SELECT emp_code FROM tmp_pw_alloc
                     WHERE join_date <= @pw_slot_date AND assigned < site_count
-                      AND emp_code <> @pw_today1 AND emp_code <> @pw_today2
+                      AND FIND_IN_SET(emp_code, @pw_today) = 0
                     ORDER BY assigned / site_count ASC, assigned ASC, join_date ASC, emp_code ASC
                     LIMIT 1);
             END IF;
@@ -1798,14 +1804,10 @@ DECLARE cur_kra_alloc CURSOR FOR
             UPDATE tmp_pw_alloc SET assigned = assigned + 1 WHERE emp_code = @pw_pick_emp;
             SET @pw_assigned_total = @pw_assigned_total + 1;
             SET @pw_last_emp = @pw_pick_emp;
-            IF @pw_today1 = '' THEN
-                SET @pw_today1 = @pw_pick_emp;
-            ELSE
-                SET @pw_today2 = @pw_pick_emp;
-            END IF;
+            SET @pw_today = CONCAT_WS(',', NULLIF(@pw_today, ''), @pw_pick_emp);
             SET @pw_cap = @pw_cap - 1;
         END WHILE pw_pick_loop;
-        SET @pw_slot_date = DATE_ADD(@pw_slot_date, INTERVAL 1 DAY);
+        SET @pw_slot_date = DATE_ADD(@pw_slot_date, INTERVAL @pw_gap DAY);
     END LOOP pw_day_loop;
     DROP TEMPORARY TABLE tmp_pw_alloc;
 
@@ -5718,3 +5720,25 @@ COMMIT;
 --    WHERE salm_employee_code LIKE 'SDL-%';
 -- Then use Salary Management -> Generate Salary Slip for the required month.
 -- ============================================================================
+
+
+-- ============================================================================
+-- LOGIN CREDENTIALS FOR EXISTING ADMIN / HR / MANAGER / EMPLOYEE ACCOUNTS
+-- Updates uacc_password only, for four EXISTING accounts matched by email.
+-- No user is created; roles (user_group_users) and reporting lines are untouched.
+-- The app stores passwords with CodeIgniter's Encryption library
+-- ($this->encryption->encrypt()) and compares via decrypt(), so the values
+-- below are ciphertexts of the plain passwords made with the app's own key.
+--   Admin    sdladmin@gmail.com           sdlAdmin@123
+--   HR       olivia.johnson@gmail.com     sdlHr@123
+--   Manager  kaia.martinez@gmail.com      sdlManager@123
+--   Employee kaia.martin@gmail.com        sdlEmployee@123
+-- ============================================================================
+UPDATE user_accounts SET uacc_password = 'db4c1639728c267c0e98ebba8e4de30dfdb4313944660c4f99bfd08a4c65bfbb59d1f8f5a0eb02ddbbdaa4fa46a5ef16cb9db9b8ecbf9eb348a5225ba705878dQPGn1oWdI2RtKMfxp3ZiruwdEcyj7JJRz2cb6ylXYLc='
+WHERE uacc_email = 'sdladmin@gmail.com';
+UPDATE user_accounts SET uacc_password = 'd61d925e693126906b3a2d103c14d2416df6be33712eddbf507471f79218b07909e8f798095b6663aa1a346783493e70bc7e01175f29b08c99f57de0a94e13d3pnpjgH0+vmy4HvPagSAisRe8+BGQkxQiwcvYNTnby6U='
+WHERE uacc_email = 'olivia.johnson@gmail.com';
+UPDATE user_accounts SET uacc_password = 'c3ef82c9c9c0805eafd65e4cc21a433e9c5ad28f7cf42832ee3d248735ed0d29daae933c2912cf75527b760223556992f760ac6c7d5c0bdd20ffdfc612be3ab0PE3J0VUeI0SXHq1ayOuER46RlTjosiMsbWpI3TrjQ2M='
+WHERE uacc_email = 'kaia.martinez@gmail.com';
+UPDATE user_accounts SET uacc_password = '1f61ca814e7605d3a0d1c7abb8f0135fb72009b21b378769f329b3f0bf6e5a3f06300a342b1c34cd83adb8aa4bcd8a92cb5bb7954600d4bd8eb00015e3924493DLEICvdBBqPwoPFOU/Iv8gb3yB2DFGL3TYpzY59n76w='
+WHERE uacc_email = 'kaia.martin@gmail.com';
